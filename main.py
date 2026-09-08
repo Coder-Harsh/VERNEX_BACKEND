@@ -266,6 +266,113 @@ def validate_driving_license(dl_number: str) -> Tuple[bool, str]:
 
     return True, "Driving licence format, state code, and issue year are plausible"
 
+# Common visa category words. Checked as independent substring matches, not
+# a priority order -- whichever appears in the text is reported.
+VISA_TYPE_KEYWORDS = [
+    "E-TOURIST", "E-BUSINESS", "E-MEDICAL", "E-CONFERENCE", "TOURIST",
+    "BUSINESS", "EMPLOYMENT", "STUDENT", "MEDICAL", "CONFERENCE",
+    "TRANSIT", "JOURNALIST", "RESEARCH", "DIPLOMATIC", "OFFICIAL",
+]
+
+def extract_visa(text: str) -> dict:
+    """Extract visa fields from OCR text.
+
+    HONESTY NOTE: unlike a passport's MRZ, there is no single universal
+    template for a visa -- layout varies by issuing country, visa category,
+    and format (a physical sticker vs. an e-visa printout). This looks for
+    commonly-printed labeled fields rather than assuming one fixed layout.
+    A field coming back None means "not found on this document", not
+    "invalid" -- only a field that WAS found and fails a check (e.g. an
+    expired validity window) should count as a real signal.
+    """
+    upper = text.upper()
+    result = {
+        "visa_number": None,
+        "visa_type": None,
+        "entries": None,
+        "duration_of_stay_days": None,
+        "valid_from": None,
+        "valid_until": None,
+        "linked_passport_number": None,
+    }
+
+    m = re.search(r'VISA\s*(?:NO\.?|NUMBER|NUM)\s*[:\-]?\s*([A-Z0-9]{6,15})', upper)
+    if m:
+        result["visa_number"] = m.group(1)
+
+    for vt in VISA_TYPE_KEYWORDS:
+        if vt in upper:
+            result["visa_type"] = vt.title()
+            break
+
+    if re.search(r'MULTIPLE\s*ENTR', upper) or re.search(r'ENTR(?:Y|IES)\s*[:\-]?\s*MULTIPLE', upper):
+        result["entries"] = "Multiple"
+    elif re.search(r'DOUBLE\s*ENTR', upper):
+        result["entries"] = "Double"
+    elif re.search(r'SINGLE\s*ENTR', upper):
+        result["entries"] = "Single"
+
+    m = (re.search(r'DURATION\s*OF\s*STAY\s*[:\-]?\s*(\d{1,3})\s*DAYS', upper)
+         or re.search(r'(\d{1,3})\s*DAYS', upper))
+    if m:
+        result["duration_of_stay_days"] = int(m.group(1))
+
+    date_pat = r'(\d{1,2}[/\-\.]\d{1,2}[/\-\.]\d{2,4})'
+    m = re.search(r'VALID\s*FROM\s*[:\-]?\s*' + date_pat, upper)
+    if m:
+        result["valid_from"] = m.group(1)
+    m = re.search(r'VALID\s*(?:UNTIL|UPTO|UP\s*TO|TO|TILL)\s*[:\-]?\s*' + date_pat, upper)
+    if m:
+        result["valid_until"] = m.group(1)
+
+    # The passport number printed on the visa itself, letting a border
+    # officer's upload of BOTH a visa and its associated passport be
+    # cross-checked against each other -- see the linked_document handling
+    # in the main endpoint below.
+    m = re.search(r'PASSPORT\s*(?:NO\.?|NUMBER)\s*[:\-]?\s*([A-Z][0-9]{6,8})', upper)
+    if m:
+        result["linked_passport_number"] = m.group(1)
+
+    return result
+
+def _parse_flexible_date(s: Optional[str]):
+    """Tries common date separator/order variants seen across visa formats.
+    Returns a datetime, or None if nothing recognisable was found."""
+    if not s:
+        return None
+    s = s.strip()
+    for fmt in ("%d/%m/%Y", "%d-%m-%Y", "%d.%m.%Y", "%d/%m/%y", "%d-%m-%y",
+                "%m/%d/%Y", "%Y-%m-%d", "%Y/%m/%d"):
+        try:
+            return datetime.strptime(s, fmt)
+        except ValueError:
+            continue
+    return None
+
+def validate_visa(visa_data: dict) -> Tuple[Optional[bool], str]:
+    """Checks the visa's validity window against today's date -- this is
+    the "Entry Validation" field the problem statement asks for: whether
+    this visa is currently within the window it's actually valid for entry.
+
+    Returns (is_valid, reason). is_valid is None specifically when there
+    isn't enough information to make the call at all (no end date could be
+    read) -- that is a "could not check" result, and is kept distinct from
+    an actual "failed" result so the caller doesn't penalise a document for
+    OCR simply missing a field.
+    """
+    valid_until = _parse_flexible_date(visa_data.get("valid_until"))
+    valid_from = _parse_flexible_date(visa_data.get("valid_from"))
+
+    if not valid_until:
+        return None, "No visa validity end date could be read from this document"
+
+    now = datetime.utcnow()
+    if valid_from and now < valid_from:
+        return False, f"Visa is not yet within its valid entry window (valid from {visa_data['valid_from']})"
+    if now > valid_until:
+        return False, f"Visa has expired (valid until {visa_data['valid_until']})"
+    return True, f"Visa is within its valid entry window (until {visa_data['valid_until']})"
+
 def extract_aadhaar(text: str) -> Optional[str]:
     # NOTE: OCR frequently breaks the three 4-digit groups across a line
     # wrap, inserting a newline or more than one space between them. The
@@ -341,6 +448,20 @@ def strict_indian_id_check(text):
     # 🔥 FIX 1: Fuzzy matching for PAN Cards
     if pan or "INCOMETAX" in clean_text or "GOVT.OFINDIA" in clean_text:
         return "PAN Card", 100
+
+    # NEW: Visa detection, checked before the passport/MRZ check below. A
+    # standalone e-visa or visa sticker won't contain "P<" MRZ text, but a
+    # passport bio page could incidentally mention the word "visa" in fine
+    # print -- requiring a concrete visa-specific signal (a parsed number,
+    # a recognised visa category, or explicit "duration of stay"/"entries"
+    # wording) rather than the bare word "visa" avoids misclassifying in
+    # either direction.
+    visa_fields = extract_visa(text)
+    if (visa_fields.get("visa_number") or visa_fields.get("visa_type")
+            or "DURATIONOFSTAY" in clean_text or "NUMBEROFENTRIES" in clean_text):
+        if "0000000" in clean_text or "1234567" in clean_text:
+            return "FAKE VISA (DUMMY DATA)", -100
+        return "Visa", 90
 
     # 🔥 FIX 2: Better MRZ/Passport detection
     if "P<IND" in clean_text or "PASSPORT" in clean_text:
@@ -423,10 +544,17 @@ async def screen_document(
     file: UploadFile = File(...),
     selfie: Optional[UploadFile] = File(None),
     uidai_pubkey: Optional[UploadFile] = File(None),
+    # NEW: an optional second document for cross-referencing -- e.g. upload
+    # a visa as `file` and its associated passport as `linked_document` (or
+    # vice versa). This does NOT require a database: it's a same-request
+    # comparison of two documents the officer is looking at together, not
+    # a lookup against stored records.
+    linked_document: Optional[UploadFile] = File(None),
 ):
     contents = await file.read()
     selfie_contents = await selfie.read() if selfie is not None else None
     uidai_pubkey_bytes = await uidai_pubkey.read() if uidai_pubkey is not None else None
+    linked_contents = await linked_document.read() if linked_document is not None else None
 
     try:
         pil_img = Image.open(io.BytesIO(contents)).convert("RGB")
@@ -468,6 +596,7 @@ async def screen_document(
         pan = extract_pan(extracted_text)
         aadhaar = extract_aadhaar(extracted_text)
         driving_license = extract_driving_license(extracted_text)
+        visa_fields = extract_visa(extracted_text) if doc_type_guess == "Visa" else None
         mrz_parsed, mrz_msg = parse_mrz_from_text(extracted_text)
         qr_parsed = parse_qr_payload(qr_data) if qr_present else {"raw": "", "aadhaar": None, "pan": None, "fields": {}, "xml": None, "signature_verified": None, "signature_reason": None}
 
@@ -582,6 +711,44 @@ async def screen_document(
                 reasons.append(f"🚨 Driving licence check failed: {dl_reason}")
                 score += 30
 
+        if visa_fields:
+            visa_valid, visa_reason = validate_visa(visa_fields)
+            if visa_valid is True:
+                reasons.append(f"✅ {visa_reason}")
+                score -= 15
+            elif visa_valid is False:
+                reasons.append(f"🚨 {visa_reason}")
+                score += 40  # an expired/not-yet-valid visa is a hard, direct problem
+            else:
+                # Could not determine either way (e.g. OCR missed the date)
+                # -- reported for transparency, but deliberately not scored
+                # as either a pass or a fail.
+                reasons.append(f"ℹ️ {visa_reason}")
+
+            # Cross-check against a linked passport, if one was uploaded
+            # alongside this visa. This is the passport<->visa connection
+            # check -- done here as a same-request comparison, not a
+            # database lookup, since both documents are already in hand.
+            if linked_contents and visa_fields.get("linked_passport_number"):
+                try:
+                    linked_pil = Image.open(io.BytesIO(linked_contents)).convert("RGB")
+                    linked_cv2 = cv2.imdecode(np.frombuffer(linked_contents, np.uint8), cv2.IMREAD_COLOR)
+                    linked_text = run_smart_ocr(linked_pil, linked_cv2)
+                    linked_mrz, _ = parse_mrz_from_text(linked_text)
+                    if linked_mrz and linked_mrz.get("passport_number"):
+                        if linked_mrz["passport_number"] == visa_fields["linked_passport_number"]:
+                            matches.append("Visa↔Passport number match")
+                            reasons.append("✅ Visa's linked passport number matches the uploaded passport")
+                            score -= 15
+                        else:
+                            mismatches.append("Visa↔Passport number mismatch")
+                            reasons.append("🚨 Visa's linked passport number does NOT match the uploaded passport")
+                            score += 40
+                    else:
+                        reasons.append("ℹ️ Linked document was provided but no passport number could be read from it to cross-check")
+                except Exception as link_err:
+                    print(f"[WARN] Linked document cross-check failed: {link_err}")
+
         if mrz_parsed:
             if mrz_parsed.get("valid_checks"):
                 reasons.append("✅ MRZ checksums valid")
@@ -625,6 +792,7 @@ async def screen_document(
             "pan": pan,
             "aadhaar": aadhaar,
             "driving_license": driving_license,
+            "visa": visa_fields,
             "mrz": mrz_parsed,
             "qr": qr_parsed.get("fields", {}) if qr_parsed else {},
             "qr_raw": qr_parsed.get("raw"),
