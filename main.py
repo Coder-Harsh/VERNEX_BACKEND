@@ -1,27 +1,19 @@
-import os
-import cv2
-import numpy as np
-import re
-from fastapi import FastAPI, File, UploadFile
-from fastapi.middleware.cors import CORSMiddleware
-import pytesseract
-import shutil
-from PIL import Image, ExifTags
-import io
-from datetime import datetime
-import xml.etree.ElementTree as ET
-from typing import Tuple, Optional
+import os #These modules help you move data around your computer or server. used to interect with the OS it help to provide bridge bbtw pytho and my os 
+import cv2  #LIB use for image processing and computer vision tasks
+# it works by using mathematical expression to image pixels and then it can detect the edges, shapes, and patterns in the image.
+import numpy as np  #Used for performing mathematical operations on large grids of pixels.
+import re # finding the pattern in text extract from the pytessarct 
+from fastapi import FastAPI, File, UploadFile   #Use for api connection with with backend and for uploading file.
+from fastapi.middleware.cors import CORSMiddleware # to allow communication between frontend and backend                       
+import pytesseract  #used to extract readable text from the image.
+import shutil # used for high level operation. it help to delete the data after processing and also it help to move the data from one location to another location.
+from PIL import Image, ExifTags #PIL (pillow) have modules like Image and ExifTags. It's used to read hidden metadata from the image.  
+import io  #it is used to handle the data in memory without saving it in the hard disk
+from datetime import datetime # it is used to get the current date and time     
+import xml.etree.ElementTree as ET #It is used to read the xml data from the qr code and it is used to parse the xml data.
+from typing import Tuple, Optional  
 
-# BUG FIX: this used to hardcode tesseract_cmd = "/usr/bin/tesseract",
-# which only exists on Linux. That's correct for the Docker container
-# deployed to Railway, but means this exact file would fail locally on
-# Windows (where tesseract installs to Program Files, not /usr/bin) --
-# forcing you to manually flip this line back and forth every time you
-# switch between local testing and pushing to deploy. shutil.which()
-# searches the system PATH on whichever OS is actually running, so this
-# finds the right binary automatically either way. The explicit Linux path
-# is kept only as a fallback in case PATH isn't set inside some minimal
-# container image.
+
 _tess_path = shutil.which("tesseract")
 if _tess_path:
     pytesseract.pytesseract.tesseract_cmd = _tess_path
@@ -30,9 +22,10 @@ elif os.name != "nt" and os.path.exists("/usr/bin/tesseract"):
 # else: leave pytesseract's own default resolution in place.
 
 
-# Optional libraries
+# Optional libraries  used for MRZ parsing, UIDAI signature verification, and face recognition. If  these are not installed the code will stoll run.
+
 try:
-    from mrz.parser import MRZParser
+    from mrz.checker.td3 import TD3CodeChecker
     MRZ_LIB_AVAILABLE = True
 except Exception:
     MRZ_LIB_AVAILABLE = False
@@ -47,7 +40,7 @@ except Exception:
 try:
     import face_recognition
     FACE_RECOG_AVAILABLE = True
-except Exception:
+except (Exception, SystemExit):
     FACE_RECOG_AVAILABLE = False
 
 app = FastAPI()
@@ -76,7 +69,9 @@ _verhoeff_p = [
     [8,9,1,6,0,4,3,5,2,7], [9,4,5,3,1,2,6,8,7,0], [4,2,8,6,5,7,3,9,0,1],
     [2,7,9,3,8,0,6,4,1,5], [7,0,4,6,9,1,3,2,5,8],
 ]
-
+#This verchoeff algo. is used to analyse the adhaar number and check the validation of the number.
+# it work on forming the matrix and then it will check the checksum of the number and return true or false.
+# sometimes the pytesseract orc may mistakenly read B as 8 or as 0. where the vercheoff helps to correctly validate the adhaar number.
 def verhoeff_validate(numstr: str) -> bool:
     # BUG FIX: this was indexing the permutation table with (i+1) % 8
     # instead of i % 8. The standard Verhoeff algorithm indexes the
@@ -115,9 +110,18 @@ def parse_mrz_from_text(text: str) -> Tuple[Optional[dict], str]:
             for i in range(len(lines)-1):
                 if 'P<' in lines[i] or lines[i].startswith('P<'):
                     block = lines[i] + "\n" + lines[i+1]
-                    parsed = MRZParser(block).parse()
-                    if parsed:
-                        return parsed.to_dict(), "MRZ parsed via mrz lib"
+                    checker = TD3CodeChecker(block)
+                    if checker:
+                        fields = checker.fields()
+                        return {
+                            "passport_number": fields.document_number,
+                            "surname": normalize_text(fields.surname),
+                            "given_names": normalize_text(fields.name),
+                            "birth_date": fields.birth_date,
+                            "expiry": fields.expiry_date,
+                            "valid_checks": True,
+                            "reasons": [],
+                        }, "MRZ parsed via mrz lib"
         except Exception:
             pass
 
