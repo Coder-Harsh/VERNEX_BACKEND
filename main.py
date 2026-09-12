@@ -48,7 +48,7 @@ app = FastAPI()
 app.add_middleware(
     CORSMiddleware,
     allow_origins=["*"],
-    allow_credentials=True,
+    allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -237,7 +237,7 @@ def extract_driving_license(text: str) -> Optional[str]:
     "MH12...") with no separator, which destroys the \\b boundary this regex
     needs and silently fails to match at all.
     """
-    m = re.search(r'\b([A-Z]{2})[\s-]*(\d{2})[\s-]*(\d{4})[\s-]*(\d{7})\b', text.upper())
+    m = re.search(r'\b([A-Z]{2})[\s\-\/]*(\d{2})[\s\-\/]*(\d{4})[\s\-\/]*(\d{7})\b', text.upper())
     return ''.join(m.groups()) if m else None
 
 def validate_driving_license(dl_number: str) -> Tuple[bool, str]:
@@ -475,15 +475,41 @@ def strict_indian_id_check(text):
     elif "P<" in clean_text:
         return "Foreign Passport", 50
 
-    # 🔥 FIX 3: Fuzzy Aadhaar Keywords (OCR makes spelling mistakes!)
-    aadhaar_keywords = ["GOVERNMENTOF", "GOVTOFINDIA", "AADHAAR", "AADHAR", "VID:", "UID:", "DOB:", "YEAROFBIRTH", "MALE", "FEMALE", "UNIQUEIDENTIFICATION"]
-    if any(keyword in clean_text for keyword in aadhaar_keywords):
+    # 1. Driving License Check (PRIORITY: MUST RUN BEFORE GENERIC AADHAAR KEYWORDS)
+    # Driving licences are state-issued ("GOVERNMENT OF [STATE]") and always contain
+    # DOB and Sex/Gender (MALE/FEMALE). If checked after Aadhaar, generic keywords like
+    # "DOB:", "MALE", or "GOVERNMENTOF" hijack the document and misclassify it as Aadhaar.
+    dl_number = extract_driving_license(text)
+    dl_keywords = [
+        "DRIVINGLICENCE", "DRIVINGLICENSE", "TRANSPORTDEPARTMENT",
+        "MOTORVEHICLE", "MOTORVEHICLES", "AUTHORISATIONTODRIVE",
+        "AUTHORIZATIONTODRIVE", "INDIANUNIONDRIVINGLICENCE", "UNIONOFINDIA",
+        "FORM7", "DLNO", "D.L.NO", "BADGENO", "LMV", "MCWG"
+    ]
+    if dl_number or any(kw in clean_text for kw in dl_keywords):
         if any(dummy in clean_text for dummy in ["000000000000", "111122223333"]):
-            return "FAKE AADHAAR (TEMPLATE)", -100
-        return "Aadhaar Card", 90
-
-    if "DRIVINGLICENCE" in clean_text or "TRANSPORTDEPARTMENT" in clean_text or "LICENSE" in clean_text or extract_driving_license(text):
+            return "FAKE DRIVING LICENSE (DUMMY DATA)", -100
         return "Driving License", 90
+
+    # 2. Aadhaar Card Check
+    # Only match if genuine Aadhaar-specific signals exist:
+    # An extracted 12-digit Aadhaar number, or explicit keywords ("AADHAAR", "UIDAI", "VID:").
+    # Generic tokens like "DOB:", "MALE", "FEMALE", or bare "GOVERNMENT OF" are NOT Aadhaar-specific
+    # and MUST NOT trigger Aadhaar on their own.
+    aadhaar_num = extract_aadhaar(text)
+    explicit_aadhaar_keywords = [
+        "AADHAAR", "AADHAR", "UIDAI", "UNIQUEIDENTIFICATION",
+        "MERAAADHAAR", "ENROLMENTNO", "ENROLLMENTNO", "VID:"
+    ]
+    has_aadhaar_kw = any(keyword in clean_text for keyword in explicit_aadhaar_keywords)
+    has_gov_india = ("GOVERNMENTOFINDIA" in clean_text or "GOVTOFINDIA" in clean_text)
+
+    if aadhaar_num or has_aadhaar_kw or (has_gov_india and ("YEAROFBIRTH" in clean_text or "DOB" in clean_text)):
+        if any(dummy in clean_text for dummy in ["000000000000", "111122223333", "123412341234"]):
+            return "FAKE AADHAAR (TEMPLATE)", -100
+        if "GOVERNMENTOF" in clean_text and "INDIA" not in clean_text:
+            return "FAKE TEMPLATE (MISSING TEXT)", -100
+        return "Aadhaar Card", 90
 
     return "Unknown/Invalid", 0
 
@@ -695,12 +721,16 @@ async def screen_document(
         if doc_score == 100: score -= 10
         elif doc_score == 90: score -= 5
 
-        if aadhaar and len(aadhaar) == 12 and verhoeff_validate(aadhaar):
+        if doc_type_guess == "Aadhaar Card":
+            if aadhaar and len(aadhaar) == 12 and verhoeff_validate(aadhaar):
+                reasons.append("✅ Aadhaar format/Verhoeff valid")
+                score -= 20
+            elif aadhaar:
+                reasons.append("🚨 Aadhaar found but checksum invalid")
+                score += 40
+        elif aadhaar and len(aadhaar) == 12 and verhoeff_validate(aadhaar):
             reasons.append("✅ Aadhaar format/Verhoeff valid")
-            score -= 20
-        elif aadhaar:
-            reasons.append("🚨 Aadhaar found but checksum invalid")
-            score += 40
+            score -= 10
 
         if driving_license:
             dl_valid, dl_reason = validate_driving_license(driving_license)
