@@ -38,6 +38,7 @@ DB_CONFIG = {
     "user": os.getenv("DB_USER", "postgres"),
     "password": os.getenv("DB_PASSWORD", ""),
 }
+DB_SSLMODE = os.getenv("DB_SSLMODE", "prefer")
 
 # Optional psycopg2 import to avoid crashing if binary not available
 try:
@@ -65,6 +66,8 @@ def get_connection():
 
     # Priority 2: Discrete parameters
     config = dict(DB_CONFIG)
+    if DB_SSLMODE:
+        config["sslmode"] = DB_SSLMODE
     try:
         config["port"] = int(config["port"])
     except (ValueError, TypeError):

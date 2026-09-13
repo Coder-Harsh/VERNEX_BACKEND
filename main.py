@@ -1,18 +1,56 @@
-import os #These modules help you move data around your computer or server. used to interect with the OS it help to provide bridge bbtw pytho and my os 
-import cv2  #LIB use for image processing and computer vision tasks
-# it works by using mathematical expression to image pixels and then it can detect the edges, shapes, and patterns in the image.
-import numpy as np  #Used for performing mathematical operations on large grids of pixels.
-import re # finding the pattern in text extract from the pytessarct 
-from fastapi import FastAPI, File, UploadFile   #Use for api connection with with backend and for uploading file.
-from fastapi.middleware.cors import CORSMiddleware # to allow communication between frontend and backend                       
-import pytesseract  #used to extract readable text from the image.
-import shutil # used for high level operation. it help to delete the data after processing and also it help to move the data from one location to another location.
-from PIL import Image, ExifTags #PIL (pillow) have modules like Image and ExifTags. It's used to read hidden metadata from the image.  
-import io  #it is used to handle the data in memory without saving it in the hard disk
-from datetime import datetime # it is used to get the current date and time     
-import xml.etree.ElementTree as ET #It is used to read the xml data from the qr code and it is used to parse the xml data.
-from typing import Tuple, Optional  
+import os
+import cv2
+import numpy as np
+import re
+from fastapi import FastAPI, File, UploadFile, Request, HTTPException
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
+import pytesseract
+import shutil
+from PIL import Image, ExifTags
+import io
+from datetime import datetime, timezone
+import xml.etree.ElementTree as ET
+from typing import Tuple, Optional
+import base64
+import hashlib
+import json
+import threading
+import uuid
 
+from app.security import (
+    MAX_UPLOAD_BYTES,
+    check_rate_limit,
+    create_access_token,
+    hash_password,
+    read_upload_safely,
+    require_auth,
+    sha256_bytes,
+    verify_password,
+)
+from app.audit import append_audit_event, verify_audit_chain
+from app.blockchain.fabric_gateway import fabric_gateway
+
+# AES-256-GCM encryption is used for sensitive server-side audit payloads.
+# Keep DOCUMENT_ENCRYPTION_KEY and JWT_SECRET outside source control.
+try:
+    from app.security import encrypt_text, decrypt_text
+    CRYPTO_AVAILABLE = True
+except Exception:
+    CRYPTO_AVAILABLE = False
+
+def encrypt_detail(value) -> str:
+    if not CRYPTO_AVAILABLE:
+        raise RuntimeError("Cryptography is unavailable.")
+    return encrypt_text(json.dumps(value, default=str, ensure_ascii=False, sort_keys=True))
+
+def decrypt_detail(token: str):
+    if not CRYPTO_AVAILABLE:
+        raise RuntimeError("Cryptography is unavailable.")
+    return json.loads(decrypt_text(token))
+
+# Legacy compatibility name; persistent audit records are written by app.audit.
+_audit_lock = threading.Lock()
 
 _tess_path = shutil.which("tesseract")
 if _tess_path:
@@ -51,11 +89,40 @@ except Exception as _db_err:
     DB_AVAILABLE = False
     database = None
 
-app = FastAPI()
+app = FastAPI(
+    title="SIH Secure Document Screening API",
+    version="2.0.0",
+    docs_url="/docs",
+    redoc_url="/redoc",
+)
+
+@app.middleware("http")
+async def security_middleware(request: Request, call_next):
+    # Health/auth/docs stay reachable for deployment checks and login.
+    public_paths = {"/", "/health", "/api/auth/login", "/docs", "/redoc", "/openapi.json"}
+    client_ip = request.client.host if request.client else "unknown"
+    try:
+        check_rate_limit(client_ip)
+        if os.getenv("AUTH_ENABLED", "true").lower() == "true" and request.url.path.startswith("/api/") and request.url.path not in public_paths:
+            require_auth(request)
+        response = await call_next(request)
+        response.headers["X-Content-Type-Options"] = "nosniff"
+        response.headers["X-Frame-Options"] = "DENY"
+        response.headers["Referrer-Policy"] = "no-referrer"
+        response.headers["Cache-Control"] = "no-store"
+        return response
+    except HTTPException as exc:
+        return JSONResponse(status_code=exc.status_code, content={"detail": exc.detail}, headers=exc.headers or {})
+    except Exception as exc:
+        return JSONResponse(status_code=500, content={"detail": "Internal security middleware error"})
 
 @app.on_event("startup")
 async def startup_db_check():
-    """Verify PostgreSQL connectivity on startup and ensure tables exist."""
+    """Verify PostgreSQL connectivity and security configuration on startup."""
+    if not os.getenv("DOCUMENT_ENCRYPTION_KEY"):
+        print("[WARN] DOCUMENT_ENCRYPTION_KEY is not configured; encrypted audit logging will fail.")
+    if os.getenv("AUTH_ENABLED", "true").lower() == "true" and not os.getenv("ADMIN_PASSWORD_HASH"):
+        print("[WARN] ADMIN_PASSWORD_HASH is missing; /api/auth/login will reject credentials.")
     if DB_AVAILABLE and database is not None:
         try:
             status = database.check_db_status()
@@ -69,10 +136,10 @@ async def startup_db_check():
 
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=[o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:3000,http://localhost:5173").split(",") if o.strip()],
     allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
+    allow_methods=["GET", "POST", "OPTIONS"],
+    allow_headers=["Authorization", "Content-Type", "X-Request-ID"],
 )
 
 def normalize_text(s: str) -> str:
@@ -589,6 +656,34 @@ def run_smart_ocr(pil_img, img_cv2):
     return text1 + "\n" + text2
 
 # -------------------------
+# Authentication / health / audit endpoints
+# -------------------------
+@app.get("/")
+async def root():
+    return {"service": "SIH Secure Document Screening API", "version": "2.0.0"}
+
+@app.get("/health")
+async def health():
+    return {"status": "ok", "database_module": DB_AVAILABLE, "fabric_enabled": fabric_gateway.enabled}
+
+@app.post("/api/auth/login")
+async def login(payload: dict):
+    username = str(payload.get("username", ""))
+    password = str(payload.get("password", ""))
+    expected_user = os.getenv("ADMIN_USERNAME", "admin")
+    password_hash = os.getenv("ADMIN_PASSWORD_HASH", "")
+    if not password_hash or username != expected_user or not verify_password(password, password_hash):
+        raise HTTPException(status_code=401, detail="Invalid username or password.")
+    return {
+        "access_token": create_access_token(username, role=os.getenv("ADMIN_ROLE", "verifier")),
+        "token_type": "bearer",
+    }
+
+@app.get("/api/security/audit-status")
+async def audit_status():
+    return verify_audit_chain()
+
+# -------------------------
 # Main endpoint (God Mode Scoring)
 # -------------------------
 @app.post("/api/upload")
@@ -603,10 +698,18 @@ async def screen_document(
     # a lookup against stored records.
     linked_document: Optional[UploadFile] = File(None),
 ):
-    contents = await file.read()
-    selfie_contents = await selfie.read() if selfie is not None else None
-    uidai_pubkey_bytes = await uidai_pubkey.read() if uidai_pubkey is not None else None
-    linked_contents = await linked_document.read() if linked_document is not None else None
+    contents = await read_upload_safely(file, required=True)
+    selfie_contents = await read_upload_safely(selfie, required=False)
+    linked_contents = await read_upload_safely(linked_document, required=False)
+    uidai_pubkey_bytes = None
+    if uidai_pubkey is not None:
+        uidai_pubkey_bytes = await uidai_pubkey.read(1024 * 1024 + 1)
+        if len(uidai_pubkey_bytes) > 1024 * 1024:
+            raise HTTPException(413, "UIDAI public key file exceeds 1 MB.")
+
+    document_hash = sha256_bytes(contents)
+    verification_id = "VER-" + uuid.uuid4().hex.upper()
+    started_at = datetime.now(timezone.utc).isoformat()
 
     try:
         pil_img = Image.open(io.BytesIO(contents)).convert("RGB")
@@ -949,9 +1052,12 @@ async def screen_document(
             "database_verification": db_verification,
         }
 
-        return {
+        result = {
             "status": "success",
+            "verification_id": verification_id,
             "filename": file.filename,
+            "document_hash": document_hash,
+            "document_hash_algorithm": "SHA-256",
             "document_type_guess": doc_type_guess,
             "extracted": extracted,
             "face_detected": face_detected,
@@ -975,8 +1081,32 @@ async def screen_document(
             "database_verification": db_verification,
         }
 
+        # Persist a tamper-evident encrypted audit event. Never place document
+        # images, OCR text, DOB, address, or passport numbers on the ledger.
+        audit_result = append_audit_event({
+            "verification_id": verification_id,
+            "document_hash": document_hash,
+            "risk_score": score,
+            "risk_level": risk_level,
+            "document_type": doc_type_guess,
+            "timestamp": started_at,
+        })
+        result["audit"] = audit_result
+
+        # Optional Fabric ledger write: only integrity metadata is sent.
+        ledger_status = "VERIFIED" if risk_level == "Low" else "SUSPICIOUS" if risk_level == "Medium" else "REJECTED"
+        result["blockchain"] = await fabric_gateway.record_verification(
+            verification_id=verification_id,
+            document_hash=document_hash,
+            status=ledger_status,
+            risk_score=score,
+        )
+        return result
+
+    except HTTPException:
+        raise
     except Exception as e:
-        return {"status": "error", "message": str(e), "risk_score": 100, "risk_level": "High"}
+        return {"status": "error", "message": "Document processing failed.", "risk_score": 100, "risk_level": "High"}
 
 
 # -------------------------
