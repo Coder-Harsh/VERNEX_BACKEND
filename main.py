@@ -43,7 +43,29 @@ try:
 except (Exception, SystemExit):
     FACE_RECOG_AVAILABLE = False
 
+try:
+    import database
+    DB_AVAILABLE = True
+except Exception as _db_err:
+    print(f"[WARN] database module could not be imported: {_db_err}")
+    DB_AVAILABLE = False
+    database = None
+
 app = FastAPI()
+
+@app.on_event("startup")
+async def startup_db_check():
+    """Verify PostgreSQL connectivity on startup and ensure tables exist."""
+    if DB_AVAILABLE and database is not None:
+        try:
+            status = database.check_db_status()
+            if status.get("connected"):
+                print(f"[INFO] Connected to PostgreSQL on {status.get('host')}:{status.get('port')}. Tables: {status.get('tables')}")
+                database.create_tables()
+            else:
+                print(f"[INFO] PostgreSQL is offline ({status.get('host')}:{status.get('port')}). Backend screening is running in local verification mode.")
+        except Exception as e:
+            print(f"[WARN] Database startup check: {e}")
 
 app.add_middleware(
     CORSMiddleware,
@@ -783,6 +805,98 @@ async def screen_document(
                 except Exception as link_err:
                     print(f"[WARN] Linked document cross-check failed: {link_err}")
 
+        # Database cross-verification (PostgreSQL integration)
+        db_verification = {"visa": None, "passport": None}
+        if DB_AVAILABLE and database is not None:
+            # Check visa against database if visa document or visa number present
+            if visa_fields and visa_fields.get("visa_number"):
+                v_num = visa_fields["visa_number"]
+                v_linked_ppt = visa_fields.get("linked_passport_number")
+                try:
+                    db_v_res = database.verify_visa_in_db(v_num, v_linked_ppt)
+                    # Convert date objects to ISO string for clean JSON serialization
+                    if db_v_res.get("details"):
+                        for k, v in db_v_res["details"].items():
+                            if hasattr(v, "isoformat"):
+                                db_v_res["details"][k] = v.isoformat()
+                    db_verification["visa"] = db_v_res
+
+                    if db_v_res.get("checked") and db_v_res.get("found"):
+                        v_status = db_v_res.get("status")
+                        if v_status == "VERIFIED_MATCH":
+                            matches.append(f"DB Visa Verified ({v_num})")
+                            reasons.append(f"✅ Database: {db_v_res['message']}")
+                            score += db_v_res.get("risk_adjustment", -20)
+                        elif v_status in ("PASSPORT_MISMATCH", "UNLINKED_OR_SUSPECT"):
+                            mismatches.append(f"DB Visa Mismatch ({v_num})")
+                            reasons.append(f"🚨 Database: {db_v_res['message']}")
+                            score += db_v_res.get("risk_adjustment", 50)
+                        elif v_status == "EXPIRED":
+                            mismatches.append(f"DB Visa Expired ({v_num})")
+                            reasons.append(f"🚨 Database: {db_v_res['message']}")
+                            score += db_v_res.get("risk_adjustment", 40)
+                    elif db_v_res.get("checked") and not db_v_res.get("found"):
+                        reasons.append(f"ℹ️ Database: {db_v_res['message']}")
+                except Exception as db_v_err:
+                    print(f"[WARN] Database visa verification error: {db_v_err}")
+
+            # Check passport against database if MRZ or passport document present
+            passport_id_to_check = None
+            holder_name = None
+            if mrz_parsed and mrz_parsed.get("passport_number"):
+                passport_id_to_check = mrz_parsed["passport_number"]
+                holder_name = f"{mrz_parsed.get('given_names', '')} {mrz_parsed.get('surname', '')}".strip()
+            elif doc_type_guess == "Passport":
+                m_p = re.search(r'\b([A-Z][0-9]{7,8})\b', extracted_text.upper())
+                if m_p:
+                    passport_id_to_check = m_p.group(1)
+
+            if passport_id_to_check:
+                try:
+                    db_p_res = database.verify_passport_in_db(passport_id_to_check, extracted_name=holder_name)
+                    if db_p_res.get("details"):
+                        def _clean_dates(val):
+                            if isinstance(val, dict):
+                                return {k: _clean_dates(v) for k, v in val.items()}
+                            elif isinstance(val, list):
+                                return [_clean_dates(x) for x in val]
+                            elif hasattr(val, "isoformat"):
+                                return val.isoformat()
+                            return val
+                        db_p_res["details"] = _clean_dates(db_p_res["details"])
+                    db_verification["passport"] = db_p_res
+
+                    if db_p_res.get("checked") and db_p_res.get("found"):
+                        p_status = db_p_res.get("status")
+                        if p_status == "VERIFIED_MATCH_WITH_ACTIVE_VISA":
+                            matches.append(f"DB Passport & Visa Verified ({passport_id_to_check})")
+                            reasons.append(f"✅ Database: {db_p_res['message']}")
+                            score += db_p_res.get("risk_adjustment", -30)
+                        elif p_status == "VERIFIED_MATCH":
+                            matches.append(f"DB Passport Registered ({passport_id_to_check})")
+                            reasons.append(f"✅ Database: {db_p_res['message']}")
+                            score += db_p_res.get("risk_adjustment", -20)
+                        elif p_status == "VISA_PASSPORT_MISMATCH":
+                            mismatches.append(f"DB Visa-Passport Mismatch ({passport_id_to_check})")
+                            reasons.append(f"🚨 Database: {db_p_res['message']}")
+                            score += db_p_res.get("risk_adjustment", 45)
+                        elif p_status == "VISA_EXPIRED":
+                            mismatches.append(f"DB Associated Visa Expired ({passport_id_to_check})")
+                            reasons.append(f"🚨 Database: {db_p_res['message']}")
+                            score += db_p_res.get("risk_adjustment", 25)
+                        elif p_status == "NAME_MISMATCH":
+                            mismatches.append(f"DB Passport Name Mismatch ({passport_id_to_check})")
+                            reasons.append(f"🚨 Database: {db_p_res['message']}")
+                            score += db_p_res.get("risk_adjustment", 35)
+                        elif p_status == "EXPIRED":
+                            mismatches.append(f"DB Passport Expired ({passport_id_to_check})")
+                            reasons.append(f"🚨 Database: {db_p_res['message']}")
+                            score += db_p_res.get("risk_adjustment", 40)
+                    elif db_p_res.get("checked") and not db_p_res.get("found"):
+                        reasons.append(f"ℹ️ Database: {db_p_res['message']}")
+                except Exception as db_p_err:
+                    print(f"[WARN] Database passport verification error: {db_p_err}")
+
         if mrz_parsed:
             if mrz_parsed.get("valid_checks"):
                 reasons.append("✅ MRZ checksums valid")
@@ -832,6 +946,7 @@ async def screen_document(
             "qr_raw": qr_parsed.get("raw"),
             "qr_signature_verified": qr_parsed.get("signature_verified"),
             "qr_signature_reason": qr_parsed.get("signature_reason"),
+            "database_verification": db_verification,
         }
 
         return {
@@ -857,7 +972,70 @@ async def screen_document(
             "has_icon": has_icon,
             "face_match_score": face_match_score,
             "face_match_pass": face_match_pass,
+            "database_verification": db_verification,
         }
 
     except Exception as e:
         return {"status": "error", "message": str(e), "risk_score": 100, "risk_level": "High"}
+
+
+# -------------------------
+# Database Management Endpoints
+# -------------------------
+@app.get("/api/db/status")
+async def get_database_status():
+    """Returns PostgreSQL connection health, tables, and record statistics."""
+    if not DB_AVAILABLE or database is None:
+        return {"connected": False, "error": "Database module is not available"}
+    return database.check_db_status()
+
+
+@app.post("/api/db/init")
+async def initialize_database():
+    """Creates database tables and loads initial seed specimens into PostgreSQL."""
+    if not DB_AVAILABLE or database is None:
+        return {"status": "error", "message": "Database module is not available"}
+    return database.init_db()
+
+
+@app.get("/api/db/passports/{passport_id}")
+async def get_passport_record(passport_id: str):
+    """Retrieve canonical passport record from PostgreSQL."""
+    if not DB_AVAILABLE or database is None:
+        return {"error": "Database module is not available"}
+    rec = database.get_passport(passport_id)
+    if not rec:
+        return {"found": False, "message": f"Passport '{passport_id}' not found in registry"}
+    for k, v in rec.items():
+        if hasattr(v, "isoformat"):
+            rec[k] = v.isoformat()
+    return {"found": True, "passport": rec}
+
+
+@app.get("/api/db/visas/{visa_number}")
+async def get_visa_record(visa_number: str):
+    """Retrieve visa record with linked passport details from PostgreSQL."""
+    if not DB_AVAILABLE or database is None:
+        return {"error": "Database module is not available"}
+    rec = database.get_visa(visa_number)
+    if not rec:
+        return {"found": False, "message": f"Visa '{visa_number}' not found in registry"}
+    for k, v in rec.items():
+        if hasattr(v, "isoformat"):
+            rec[k] = v.isoformat()
+    return {"found": True, "visa": rec}
+
+
+@app.post("/api/db/verify-visa")
+async def verify_visa_direct(payload: dict):
+    """Direct verification of a visa number and optional printed passport number."""
+    if not DB_AVAILABLE or database is None:
+        return {"error": "Database module is not available"}
+    visa_num = payload.get("visa_number", "")
+    printed_passport = payload.get("printed_passport_number")
+    res = database.verify_visa_in_db(visa_num, printed_passport)
+    if res.get("details"):
+        for k, v in res["details"].items():
+            if hasattr(v, "isoformat"):
+                res["details"][k] = v.isoformat()
+    return res
