@@ -9,7 +9,8 @@ import pytesseract  #used to extract readable text from the image.
 import shutil # used for high level operation. it help to delete the data after processing and also it help to move the data from one location to another location.
 from PIL import Image, ExifTags #PIL (pillow) have modules like Image and ExifTags. It's used to read hidden metadata from the image.  
 import io  #it is used to handle the data in memory without saving it in the hard disk
-from datetime import datetime # it is used to get the current date and time     
+import time  # NEW: used to measure per-request processing time for analytics
+from datetime import datetime, timedelta # NEW: timedelta added for the 7-day analytics window
 import xml.etree.ElementTree as ET #It is used to read the xml data from the qr code and it is used to parse the xml data.
 from typing import Tuple, Optional  
 
@@ -22,7 +23,7 @@ elif os.name != "nt" and os.path.exists("/usr/bin/tesseract"):
 # else: leave pytesseract's own default resolution in place.
 
 
-# Optional libraries  used for MRZ parsing, UIDAI signature verification, and face recognition. If  these are not installed the code will stoll run.
+# Optional libraries  used for MRZ parsing, UIDAI signature verification, and face recognition. If  these are not installed the code will still run.
 
 try:
     from mrz.checker.td3 import TD3CodeChecker
@@ -74,6 +75,22 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+# NEW: simple root health-check, useful for confirming the deployed backend
+# is actually reachable (e.g. pasting the bare Render URL in a browser).
+@app.get("/")
+def root():
+    return {
+        "status": "success",
+        "message": "Backend is running",
+        "docs": "/docs",
+        "analytics": "/api/analytics",
+    }
+
+# NEW: in-memory analytics storage. Stores only screening outcomes/timing
+# for the dashboard -- no document images or OCR text are kept here, so
+# this doesn't add any new privacy/data-retention concern.
+analytics_records = []
 
 def normalize_text(s: str) -> str:
     if not s:
@@ -133,34 +150,74 @@ def parse_mrz_from_text(text: str) -> Tuple[Optional[dict], str]:
                 if 'P<' in lines[i] or lines[i].startswith('P<'):
                     block = lines[i] + "\n" + lines[i+1]
                     checker = TD3CodeChecker(block)
-                    if checker:
-                        fields = checker.fields()
-                        return {
-                            "passport_number": fields.document_number,
-                            "surname": normalize_text(fields.surname),
-                            "given_names": normalize_text(fields.name),
-                            "birth_date": fields.birth_date,
-                            "expiry": fields.expiry_date,
-                            "valid_checks": True,
-                            "reasons": [],
-                        }, "MRZ parsed via mrz lib"
+                    fields = checker.fields()
+                    # BUG FIX: this used to gate on `if checker:` (equivalent
+                    # to checker.result), assuming that meant "checksums are
+                    # valid". Verified directly against this library: that
+                    # flag is False even for a document with entirely
+                    # correct check digits, because it also requires the
+                    # nationality code to match a real ISO-3166 list (a
+                    # fictional/test country code like "UTO" always fails
+                    # this) and a composite "final hash" field many
+                    # documents don't meaningfully populate. Neither of
+                    # those is actually a forgery signal. Recomputing
+                    # validity ourselves from the specific hash digits the
+                    # library reports keeps this scoped to what actually
+                    # matters -- the same three checks the fallback parser
+                    # below performs -- so both code paths agree.
+                    try:
+                        pn_ok = mrz_check_digit(fields.document_number) == int(fields.document_number_hash)
+                        # passport ke number ke digits ko check krega 
+                        bd_ok = mrz_check_digit(fields.birth_date) == int(fields.birth_date_hash)
+                        # passport ke birth date ke digits ko check krega
+                        ex_ok = mrz_check_digit(fields.expiry_date) == int(fields.expiry_date_hash)
+                        # passport ke expiry date ke digits ko check krega
+                        lib_valid = pn_ok and bd_ok and ex_ok
+                        # agar teeno check pass hote hain toh passport valid hai
+                    except Exception:
+                        lib_valid = False
+                    raw_nationality = getattr(fields, "nationality", None) #nationality check krega 
+                    nationality = (raw_nationality.translate(str.maketrans("01", "OI")) # 0 ko O se replace krega and 1 ko I se replace krega 
+                                  if raw_nationality else None)   # agar raw_nationality null hai toh None return krega 
+                    return {
+                        "passport_number": fields.document_number,
+                        "surname": normalize_text(fields.surname),
+                        "given_names": normalize_text(fields.name),
+                        "nationality": nationality,
+                        "sex": getattr(fields, "sex", None),
+                        "birth_date": fields.birth_date,
+                        "expiry": fields.expiry_date,
+                        "valid_checks": lib_valid,
+                        "reasons": [] if lib_valid else ["MRZ digit check failed"],
+                    }, "MRZ parsed via mrz lib" # MRZ parse means - passport mrz ko successfully parse(numbers ko separate krke check kiya h ) kiya gaya hai 
         except Exception:
             pass
 
-    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()] #iss me text ko lines me split krke whitespace remove kr dega 
     for i in range(len(lines)-1):
-        if lines[i].startswith('P<') or 'P<' in lines[i]:
-            l1 = (lines[i] + '<'*44)[:44]
-            l2 = (lines[i+1] + '<'*44)[:44]
+        if lines[i].startswith('P<') or 'P<' in lines[i]: #iss me check krega ki text P< se start ho rha h ya ni 
+            l1 = (lines[i] + '<'*44)[:44] #iss me line 1 ko store krega and 44 digits ke baad stop krega 
+            l2 = (lines[i+1] + '<'*44)[:44] #iss me line 2 ko store krega and 44 digits ke baad stop krega 
             try:
-                passport_number = l2[0:9]
-                passport_check = int(l2[9]) if l2[9].isdigit() else None
-                birth_date = l2[13:19]
-                birth_check = int(l2[19]) if l2[19].isdigit() else None
+                passport_number = l2[0:9]    #iss me passport number ko store krega 
+                passport_check = int(l2[9]) if l2[9].isdigit() else None #iss me passport check digit ko store krega 
+                # NEW: nationality (TD3 positions 10-12) was sitting unused
+                # in the string despite being a required PS field. MRZ's
+                # monospace font commonly gets 0/O and 1/I confused by OCR;
+                # nationality is always alphabetic by spec, so digits here
+                # are near-certainly misreadings, safe to correct.
+                nationality = l2[10:13].replace('<', '') #iss me nationality ko store krega 
+                nationality = nationality.translate(str.maketrans("01", "OI")) #iss me 0 ko O se replace krega and 1 ko I se replace krega 
+                birth_date = l2[13:19]  #iss me birth date ko store krega 
+                birth_check = int(l2[19]) if l2[19].isdigit() else None #iss me birth check digit ko store krega 
+                # NEW: sex/gender (TD3 position 20) -- same gap, also an
+                # explicitly required PS field.
+                sex_raw = l2[20:21]
+                sex = sex_raw if sex_raw in ("M", "F") else ("X" if sex_raw and sex_raw != "<" else None)
                 expiry = l2[21:27]
                 expiry_check = int(l2[27]) if l2[27].isdigit() else None
 
-                pn_cd = mrz_check_digit(passport_number)
+                pn_cd = mrz_check_digit(passport_number) 
                 bd_cd = mrz_check_digit(birth_date)
                 ex_cd = mrz_check_digit(expiry)
 
@@ -172,44 +229,49 @@ def parse_mrz_from_text(text: str) -> Tuple[Optional[dict], str]:
                 surname = names[0].replace('<', ' ').strip()
                 given = names[1].replace('<', ' ').strip() if len(names) > 1 else ''
 
-                parsed = {
+                parsed = {  #iss me passport data ko store krega 
                     "passport_number": passport_number.replace('<', ''),
                     "surname": normalize_text(surname),
                     "given_names": normalize_text(given),
+                    "nationality": nationality,
+                    "sex": sex,
                     "birth_date": birth_date,
                     "expiry": expiry,
                     "valid_checks": valid,
                     "reasons": reasons
                 }
-                return parsed, "MRZ parsed (heuristic)"
-            except Exception:
+                return parsed, "MRZ parsed (heuristic)" 
+            except Exception: 
                 continue
-    return None, "No MRZ found"
+    return None, "No MRZ found"  #agar MRZ nahi milta hai toh None return krega 
 
-def parse_qr_payload(data: str) -> dict:
-    out = {"raw": data, "aadhaar": None, "pan": None, "fields": {}, "xml": None, "signature_verified": None, "signature_reason": None}
-    if not data: return out
+def parse_qr_payload(data: str) -> dict:    #iss me QR code ko parse krega 
+    out = {"raw": data, "aadhaar": None, "pan": None, "fields": {}, "xml": None, "signature_verified": None, "signature_reason": None} 
+    if not data: return out  #agar data null hai toh out return krega 
     try:
-        root = ET.fromstring(data)
-        out["xml"] = data
-        attrs = root.attrib
+        root = ET.fromstring(data)  #iss me XML ko parse krega 
+        out["xml"] = data  #iss me XML ko store krega (xml is a format in which data is stored in QR of adhaar card )
+        # means xml me vo sari details present hoti h jo adhaar ko verify krwati h jese phone number, address etc
+        attrs = root.attrib # iss me  xml file ka address store hoga  
         if attrs:
-            out["fields"] = {k.upper(): v for k, v in attrs.items()}
+            out["fields"] = {k.upper(): v for k, v in attrs.items()}  
+            #iss me k.upper() ka mtlb h ki k ki value ko uppercase me krdo 
+            #iss me attrs.items() ka mtlb h ki attrs ko items me split krega 
             for v in attrs.values():
-                m = re.search(r'\d{12}', v)
-                if m: out["aadhaar"] = m.group(0)
+                m = re.search(r'\d{12}', v) #iss me regex ka use krke 12 digits ko search krega (adhaar card ke numebrs ko) 
+                if m: out["aadhaar"] = m.group(0) #iss me agr 12 digits milte h toh unko aadhaar me store krenge 
         return out
     except ET.ParseError:
         pass
 
-    kvs = dict(re.findall(r'([A-Za-z0-9_]+)\s*=\s*([^;,\n]+)', data))
+    kvs = dict(re.findall(r'([A-Za-z0-9_]+)\s*=\s*([^;,\n]+)', data)) #iss me key value pair ko store krega 
     if kvs:
         out["fields"] = {k.upper(): v for k, v in kvs.items()}
         for v in kvs.values():
-            m = re.search(r'\d{12}', v)
-            if m: out["aadhaar"] = m.group(0)
-            m2 = re.search(r'[A-Z]{5}\d{4}[A-Z]', v)
-            if m2: out["pan"] = m2.group(0)
+            m = re.search(r'\d{12}', v) #iss me regex ka use krke 12 digits ko search krega (adhaar card ke numebrs ko) 
+            if m: out["aadhaar"] = m.group(0) #iss me agr 12 digits milte h toh unko aadhaar me store krenge 
+            m2 = re.search(r'[A-Z]{5}\d{4}[A-Z]', v) #iss me regex ka use krke pan card ke numebrs ko search krega 
+            if m2: out["pan"] = m2.group(0) #iss me agr pan card ke numebrs milte h toh unko pan me store krenge 
         return out
 
     m_a = re.search(r'\b(\d{12})\b', data)
@@ -218,18 +280,18 @@ def parse_qr_payload(data: str) -> dict:
     if m_p: out["pan"] = m_p.group(1)
     return out
 
-def verify_uidai_signature(xml_string: str, pubkey_pem_bytes: Optional[bytes] = None) -> Tuple[bool, str]:
-    if not XMLSEC_AVAILABLE: return False, "xmlsec not available"
-    if not pubkey_pem_bytes: return False, "No UIDAI public key provided."
+def verify_uidai_signature(xml_string: str, pubkey_pem_bytes: Optional[bytes] = None) -> Tuple[bool, str]: 
+    if not XMLSEC_AVAILABLE: return False, "xmlsec not available" #agar XMLSEC available nhi hai toh False return krega 
+    if not pubkey_pem_bytes: return False, "No UIDAI public key provided." #agar pubkey_pem_bytes null hai toh False return krega 
     try:
         root = LET.fromstring(xml_string.encode('utf-8'))
-        signature_node = xmlsec.tree.find_node(root, xmlsec.constants.NodeSignature)
+        signature_node = xmlsec.tree.find_node(root, xmlsec.constants.NodeSignature) #iss me signature node ko find krega 
         if signature_node is None: return False, "No Signature element found"
-        ctx = xmlsec.SignatureContext()
-        key = xmlsec.Key.from_memory(pubkey_pem_bytes, xmlsec.constants.KeyDataFormatPem, None)
+        ctx = xmlsec.SignatureContext()  
+        key = xmlsec.Key.from_memory(pubkey_pem_bytes, xmlsec.constants.KeyDataFormatPem, None)  #iss me key ko load krega 
         ctx.key = key
         ctx.verify(signature_node)
-        return True, "Signature verified"
+        return True, "Signature verified" #iss me signature ko verify krega 
     except Exception as e:
         return False, f"Signature failed: {e}"
 
@@ -322,42 +384,59 @@ def extract_visa(text: str) -> dict:
         "linked_passport_number": None,
     }
 
-    m = re.search(r'VISA\s*(?:NO\.?|NUMBER|NUM)\s*[:\-]?\s*([A-Z0-9]{6,15})', upper)
-    if m:
-        result["visa_number"] = m.group(1)
+    # BUG FIX: two side-by-side labeled fields on a visa (e.g. "VISA NO."
+    # and "VISA TYPE" in the same row) get read by OCR as "label label" on
+    # one line, then "value value" on the next -- so a value never sits
+    # immediately after its own label. Verified against real tesseract OCR
+    # output while building a test dataset: the original version below
+    # (direct regex requiring immediate adjacency) silently extracted
+    # nothing for visa_number, entries, or linked_passport_number. Finding
+    # every candidate token of the right shape and picking whichever is
+    # closest to the label survives this regardless of the order OCR
+    # produced them in.
+    def _nearest_token(label_pattern: str, token_pattern: str) -> Optional[str]:
+        lm = re.search(label_pattern, upper)
+        candidates = [(m.group(0), m.start()) for m in re.finditer(token_pattern, upper)]
+        if not lm or not candidates:
+            return None
+        return min(candidates, key=lambda c: abs(c[1] - lm.end()))[0]
+
+    result["visa_number"] = _nearest_token(r'VISA\s*(?:NO\.?|NUMBER|NUM)\b', r'\b[A-Z]{1,3}\d{5,10}\b')
 
     for vt in VISA_TYPE_KEYWORDS:
         if vt in upper:
             result["visa_type"] = vt.title()
             break
 
-    if re.search(r'MULTIPLE\s*ENTR', upper) or re.search(r'ENTR(?:Y|IES)\s*[:\-]?\s*MULTIPLE', upper):
-        result["entries"] = "Multiple"
-    elif re.search(r'DOUBLE\s*ENTR', upper):
-        result["entries"] = "Double"
-    elif re.search(r'SINGLE\s*ENTR', upper):
-        result["entries"] = "Single"
+    entry_words = [(w, m.start()) for w in ("MULTIPLE", "DOUBLE", "SINGLE")
+                   for m in re.finditer(r'\b' + w + r'\b', upper)]
+    entr_label = re.search(r'ENTR(?:Y|IES)\b', upper)
+    if entry_words and entr_label:
+        result["entries"] = min(entry_words, key=lambda w: abs(w[1] - entr_label.end()))[0].title()
 
     m = (re.search(r'DURATION\s*OF\s*STAY\s*[:\-]?\s*(\d{1,3})\s*DAYS', upper)
          or re.search(r'(\d{1,3})\s*DAYS', upper))
     if m:
         result["duration_of_stay_days"] = int(m.group(1))
 
-    date_pat = r'(\d{1,2}[/\-\.]\d{1,2}[/\-\.]\d{2,4})'
-    m = re.search(r'VALID\s*FROM\s*[:\-]?\s*' + date_pat, upper)
-    if m:
-        result["valid_from"] = m.group(1)
-    m = re.search(r'VALID\s*(?:UNTIL|UPTO|UP\s*TO|TO|TILL)\s*[:\-]?\s*' + date_pat, upper)
-    if m:
-        result["valid_until"] = m.group(1)
+    # Same column-reordering issue applies to the dates: find every date-like
+    # value and its position, then assign each label whichever is closest,
+    # instead of requiring the date to immediately follow the label.
+    date_pat = r'\d{1,2}[/\-\.]\d{1,2}[/\-\.]\d{2,4}'
+    all_dates = [(m.group(0), m.start()) for m in re.finditer(date_pat, upper)]
 
-    # The passport number printed on the visa itself, letting a border
-    # officer's upload of BOTH a visa and its associated passport be
-    # cross-checked against each other -- see the linked_document handling
-    # in the main endpoint below.
-    m = re.search(r'PASSPORT\s*(?:NO\.?|NUMBER)\s*[:\-]?\s*([A-Z][0-9]{6,8})', upper)
-    if m:
-        result["linked_passport_number"] = m.group(1)
+    def _nearest_date(label_pattern: str) -> Optional[str]:
+        lm = re.search(label_pattern, upper)
+        if not lm or not all_dates:
+            return None
+        return min(all_dates, key=lambda d: abs(d[1] - lm.end()))[0]
+
+    result["valid_from"] = _nearest_date(r'VALID\s*FROM')
+    result["valid_until"] = _nearest_date(r'VALID\s*(?:UNTIL|UPTO|UP\s*TO|TILL)\b')
+
+    # Same reordering issue applies to the passport number printed on the
+    # visa -- use the same nearest-candidate technique as visa_number above.
+    result["linked_passport_number"] = _nearest_token(r'PASSPORT\s*(?:NO\.?|NUMBER)\b', r'\b[A-Z]\d{6,8}\b')
 
     return result
 
@@ -603,6 +682,7 @@ async def screen_document(
     # a lookup against stored records.
     linked_document: Optional[UploadFile] = File(None),
 ):
+    start_time = time.perf_counter()  # NEW: for analytics processing-time tracking
     contents = await file.read()
     selfie_contents = await selfie.read() if selfie is not None else None
     uidai_pubkey_bytes = await uidai_pubkey.read() if uidai_pubkey is not None else None
@@ -676,11 +756,30 @@ async def screen_document(
             else: mismatches.append("PAN OCR↔QR mismatch")
                 
         if mrz_parsed:
-            ocr_names = re.findall(r'([A-Z][A-Z]+\s+[A-Z][A-Z]+)', extracted_text.upper())
-            if ocr_names:
-                name_found = normalize_text(ocr_names[0])
-                if mrz_parsed.get('surname') and mrz_parsed['surname'] in name_found: matches.append("MRZ surname in OCR")
-                else: mismatches.append("MRZ↔OCR name mismatch")
+            surname = (mrz_parsed.get('surname') or '').upper().strip()
+            if surname and len(surname) >= 2:
+                # BUG FIX: this used to grab the FIRST match of "two
+                # consecutive capitalized words" ANYWHERE in the OCR text
+                # and compare THAT to the MRZ surname. On virtually any
+                # real passport, the very first such match is the country
+                # header ("REPUBLIC OF ..."), not the bearer's name -- so
+                # this was producing a false "name mismatch" on genuine
+                # documents essentially always, not just occasionally.
+                # Searching the whole printed (non-MRZ) text for the MRZ's
+                # already-known surname sidesteps the ordering problem
+                # entirely -- it doesn't matter what order OCR produced the
+                # tokens in, only whether the name is present somewhere in
+                # the human-readable portion of the document.
+                non_mrz_lines = [
+                    line for line in extracted_text.upper().split('\n')
+                    if not line.strip().startswith('P<')
+                    and not re.match(r'^[A-Z0-9<]{20,}$', line.strip())
+                ]
+                non_mrz_text = '\n'.join(non_mrz_lines)
+                if re.search(r'\b' + re.escape(surname) + r'\b', non_mrz_text):
+                    matches.append("MRZ surname in OCR")
+                else:
+                    mismatches.append("MRZ↔OCR name mismatch")
 
         face_match_score = None
         face_match_pass = None
@@ -907,7 +1006,6 @@ async def screen_document(
             else:
                 reasons.append("🚨 MRZ checksum invalid")
                 score += 50
-
         if qr_parsed.get("xml"):
             if qr_parsed.get("signature_verified") is True:
                 reasons.append("✅ UIDAI QR signature verified")
@@ -932,6 +1030,19 @@ async def screen_document(
                 reasons.append("🚨 Biometric identity failed")
                 score += 40
 
+        # BUG FIX: without this, a confirmed-invalid MRZ checksum (+50) could
+        # be fully cancelled out by an unrelated positive signal elsewhere
+        # (e.g. a database match on the passport number, -20, plus a
+        # cross-match bonus) -- verified this actually happened: a passport
+        # with a deliberately corrupted checksum still scored 0 (Low risk).
+        # A bad checksum is direct, hard evidence of alteration (this is
+        # literally "modified date of birth" from the problem statement's
+        # own challenge list) and should never be diluted away to "looks
+        # fine" by other signals, however trustworthy those other signals
+        # are individually.
+        if mrz_parsed and mrz_parsed.get("valid_checks") is False:
+            score = max(score, 45)
+
         score = int(max(0, min(100, score)))
         risk_level = "High" if score >= 70 else "Medium" if score >= 35 else "Low"
 
@@ -948,6 +1059,18 @@ async def screen_document(
             "qr_signature_reason": qr_parsed.get("signature_reason"),
             "database_verification": db_verification,
         }
+
+        # NEW: record this screening for the /api/analytics dashboard.
+        # Uses the actual computed doc_type_guess/risk_level from this
+        # request -- not hardcoded -- so it stays accurate for every
+        # document type (Aadhaar, PAN, DL, Passport, Visa alike), not just
+        # a visa+passport pair.
+        analytics_records.append({
+            "timestamp": datetime.utcnow().isoformat(),
+            "processing_time": round(time.perf_counter() - start_time, 3),
+            "risk_level": risk_level,
+            "document_type": doc_type_guess,
+        })
 
         return {
             "status": "success",
@@ -972,7 +1095,6 @@ async def screen_document(
             "has_icon": has_icon,
             "face_match_score": face_match_score,
             "face_match_pass": face_match_pass,
-            "database_verification": db_verification,
         }
 
     except Exception as e:
@@ -1039,3 +1161,55 @@ async def verify_visa_direct(payload: dict):
             if hasattr(v, "isoformat"):
                 res["details"][k] = v.isoformat()
     return res
+
+
+# NEW: analytics dashboard endpoint, mirroring the teammate's addition but
+# reading from this backend's actual real fields (doc_type_guess/risk_level)
+# rather than a hardcoded document type, so it stays accurate for every
+# document type this backend supports.
+@app.get("/api/analytics")
+async def get_analytics():
+    now = datetime.utcnow()
+    today_str = now.strftime("%Y-%m-%d")
+    today_records = [r for r in analytics_records if r["timestamp"][:10] == today_str]
+    total_today = len(today_records)
+
+    average_time = (
+        sum(r["processing_time"] for r in today_records) / total_today
+        if total_today else 0
+    )
+
+    verified = sum(1 for r in today_records if r["risk_level"] == "Low")
+    review = sum(1 for r in today_records if r["risk_level"] == "Medium")
+    high_risk = sum(1 for r in today_records if r["risk_level"] == "High")
+    review_rate = ((review + high_risk) / total_today * 100) if total_today else 0
+
+    # Hourly volume for today
+    volume = []
+    for hour in range(24):
+        count = sum(
+            1 for r in today_records
+            if datetime.fromisoformat(r["timestamp"]).hour == hour
+        )
+        volume.append({"time": f"{hour:02d}:00", "docs": count})
+
+    # Last 7 days outcomes
+    outcomes = []
+    for offset in range(6, -1, -1):
+        target = now.date() - timedelta(days=offset)
+        day_records = [r for r in analytics_records if r["timestamp"][:10] == target.isoformat()]
+        outcomes.append({
+            "day": target.strftime("%a"),
+            "verified": sum(1 for r in day_records if r["risk_level"] == "Low"),
+            "review": sum(1 for r in day_records if r["risk_level"] == "Medium"),
+            "rejected": sum(1 for r in day_records if r["risk_level"] == "High"),
+        })
+
+    return {
+        "status": "success",
+        "average_screening_time": round(average_time, 2),
+        "documents_today": total_today,
+        "review_rate": round(review_rate, 1),
+        "volume": volume,
+        "outcomes": outcomes,
+    }
