@@ -1,0 +1,8 @@
+{
+  "name": "sih-fabric-gateway",
+  "version": "1.0.0",
+  "private": true,
+  "scripts": {"build": "tsc", "start": "node dist/server.js"},
+  "dependencies": {"@grpc/grpc-js": "^1.13.0", "@hyperledger/fabric-gateway": "^1.8.0", "express": "^5.1.0"},
+  "devDependencies": {"@types/express": "^5.0.0", "@types/node": "^22.0.0", "typescript": "^5.0.0"}
+}

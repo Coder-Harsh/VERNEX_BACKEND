@@ -1,0 +1,15 @@
+fastapi
+uvicorn[standard]
+python-multipart
+opencv-python-headless<5
+numpy
+pytesseract
+pillow
+mrz
+psycopg2-binary
+python-dotenv
+cryptography
+argon2-cffi
+PyJWT
+
+requests

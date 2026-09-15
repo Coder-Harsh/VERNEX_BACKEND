@@ -1,0 +1,15 @@
+.env
+.env.*
+!.env.example
+__pycache__/
+.venv/
+venv/
+data/audit.log
+node_modules/
+fabric-gateway/node_modules/
+fabric-chaincode/node_modules/
+fabric-gateway/dist/
+fabric-chaincode/dist/
+*.key
+*.pem
+*.crt

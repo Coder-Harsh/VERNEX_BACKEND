@@ -1,0 +1,10 @@
+.env
+.git
+__pycache__
+*.pyc
+.venv
+venv
+data/audit.log
+node_modules
+fabric-gateway/node_modules
+fabric-chaincode/node_modules
