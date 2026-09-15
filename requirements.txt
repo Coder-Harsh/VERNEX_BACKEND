@@ -8,3 +8,7 @@ pillow
 mrz
 psycopg2-binary
 python-dotenv
+cryptography
+argon2-cffi
+PyJWT
+requests

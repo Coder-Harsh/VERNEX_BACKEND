@@ -1,10 +1,15 @@
 import os #These modules help you move data around your computer or server. used to interect with the OS it help to provide bridge bbtw pytho and my os 
+from dotenv import load_dotenv  # NEW: security config (.env) support
+load_dotenv()
 import cv2  #LIB use for image processing and computer vision tasks
 # it works by using mathematical expression to image pixels and then it can detect the edges, shapes, and patterns in the image.
 import numpy as np  #Used for performing mathematical operations on large grids of pixels.
 import re # finding the pattern in text extract from the pytessarct 
-from fastapi import FastAPI, File, UploadFile   #Use for api connection with with backend and for uploading file.
+import threading  # NEW: for rate limiting
+import secrets  # NEW: for verification IDs
+from fastapi import FastAPI, File, UploadFile, HTTPException   #Use for api connection with with backend and for uploading file.
 from fastapi.middleware.cors import CORSMiddleware # to allow communication between frontend and backend                       
+from fastapi.responses import JSONResponse  # NEW: for security middleware responses
 import pytesseract  #used to extract readable text from the image.
 import shutil # used for high level operation. it help to delete the data after processing and also it help to move the data from one location to another location.
 from PIL import Image, ExifTags #PIL (pillow) have modules like Image and ExifTags. It's used to read hidden metadata from the image.  
@@ -13,6 +18,25 @@ import time  # NEW: used to measure per-request processing time for analytics
 from datetime import datetime, timedelta # NEW: timedelta added for the 7-day analytics window
 import xml.etree.ElementTree as ET #It is used to read the xml data from the qr code and it is used to parse the xml data.
 from typing import Tuple, Optional  
+
+# NEW: cybersecurity layer -- SHA-256 fingerprinting, AES-256-GCM encryption,
+# Argon2 password hashing, JWT tokens, upload validation.
+from security import (
+    sha256_bytes,
+    verify_password,
+    create_access_token,
+    decode_access_token,
+    validate_image_upload,
+)
+# NEW: tamper-evident, hash-linked audit log (the "blockchain" concept in
+# its most honest, actually-deployable form -- see the integration notes
+# for why the full Hyperledger Fabric piece is kept optional).
+from audit_log import append_event, verify_chain
+
+try:
+    import requests
+except ImportError:
+    requests = None
 
 
 _tess_path = shutil.which("tesseract")
@@ -54,6 +78,103 @@ except Exception as _db_err:
 
 app = FastAPI()
 
+# NEW: security config. SECURITY_ENFORCEMENT defaults to true but can be
+# set to "false" in .env to disable JWT auth enforcement -- useful if you
+# want the existing frontend to keep working without a login flow while
+# you're still deciding whether to build one.
+SECURITY_ENFORCEMENT = os.getenv("SECURITY_ENFORCEMENT", "true").lower() == "true"
+RATE_LIMIT_REQUESTS = int(os.getenv("RATE_LIMIT_REQUESTS", "60"))
+RATE_LIMIT_WINDOW = int(os.getenv("RATE_LIMIT_WINDOW_SECONDS", "60"))
+_request_buckets = {}
+_rate_lock = threading.Lock()
+
+
+def _rate_limit_ok(ip: str) -> bool:
+    now = time.time()
+    with _rate_lock:
+        bucket = _request_buckets.setdefault(ip, [])
+        bucket[:] = [t for t in bucket if now - t < RATE_LIMIT_WINDOW]
+        if len(bucket) >= RATE_LIMIT_REQUESTS:
+            return False
+        bucket.append(now)
+        return True
+
+
+def _claims_from_request(request):
+    auth = request.headers.get("Authorization", "")
+    if not auth.startswith("Bearer "):
+        return None
+    try:
+        return decode_access_token(auth[7:])
+    except Exception:
+        return None
+
+
+def _fabric_publish(verification_id: str, document_hash: str, status: str):
+    """Optional bridge to the TypeScript Fabric Gateway service. Safe to
+    call whether or not a real Fabric network exists -- if FABRIC_GATEWAY_URL
+    isn't set, this just reports itself as disabled rather than failing."""
+    if not os.getenv("FABRIC_GATEWAY_URL") or requests is None:
+        return {"enabled": False, "message": "Fabric gateway not configured"}
+    url = os.getenv("FABRIC_GATEWAY_URL").rstrip("/") + "/verification"
+    try:
+        r = requests.post(url, json={"verificationId": verification_id, "documentHash": document_hash, "status": status}, timeout=8)
+        if r.ok:
+            return {"enabled": True, "submitted": True, "record": r.json()}
+        return {"enabled": True, "submitted": False, "message": "Fabric gateway rejected transaction"}
+    except Exception:
+        return {"enabled": True, "submitted": False, "message": "Fabric gateway unavailable"}
+
+
+# NEW: this is the endpoint the security middleware below and the README
+# both already assumed existed -- it did not, anywhere, in the version this
+# was merged from. With SECURITY_ENFORCEMENT left at its default (true),
+# that meant the backend would have been permanently locked out of itself:
+# every /api/* call needs a token, and there was no way to ever obtain one.
+from pydantic import BaseModel
+
+class LoginRequest(BaseModel):
+    username: str
+    password: str
+
+@app.post("/api/auth/login")
+async def login(payload: LoginRequest):
+    admin_username = os.getenv("ADMIN_USERNAME", "admin")
+    admin_password_hash = os.getenv("ADMIN_PASSWORD_HASH", "")
+    admin_role = os.getenv("ADMIN_ROLE", "officer")
+
+    if not admin_password_hash:
+        raise HTTPException(status_code=503, detail="Login is not configured on this server (ADMIN_PASSWORD_HASH is not set)")
+
+    if payload.username != admin_username or not verify_password(payload.password, admin_password_hash):
+        raise HTTPException(status_code=401, detail="Invalid username or password")
+
+    token = create_access_token(subject=payload.username, role=admin_role)
+    return {
+        "status": "success",
+        "access_token": token,
+        "token_type": "bearer",
+        "expires_in_minutes": int(os.getenv("JWT_EXPIRE_MINUTES", "30")),
+    }
+
+
+@app.middleware("http")
+async def security_middleware(request, call_next):
+    client_ip = request.client.host if request.client else "unknown"
+    if not _rate_limit_ok(client_ip):
+        return JSONResponse(status_code=429, content={"detail": "Too many requests; please retry later"})
+
+    protected = request.url.path.startswith("/api/") and request.url.path != "/api/auth/login"
+    if request.method == "OPTIONS":
+        return await call_next(request)
+    if SECURITY_ENFORCEMENT and protected:
+        claims = _claims_from_request(request)
+        if claims is None:
+            return JSONResponse(status_code=401, content={"detail": "Authentication required"})
+        request.state.claims = claims
+    return await call_next(request)
+
+
 @app.on_event("startup")
 async def startup_db_check():
     """Verify PostgreSQL connectivity on startup and ensure tables exist."""
@@ -68,29 +189,32 @@ async def startup_db_check():
         except Exception as e:
             print(f"[WARN] Database startup check: {e}")
 
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
-
-# NEW: simple root health-check, useful for confirming the deployed backend
-# is actually reachable (e.g. pasting the bare Render URL in a browser).
+# NEW: root health-check endpoint.
 @app.get("/")
 def root():
     return {
         "status": "success",
-        "message": "Backend is running",
+        "message": "Secure backend is running",
         "docs": "/docs",
         "analytics": "/api/analytics",
     }
 
-# NEW: in-memory analytics storage. Stores only screening outcomes/timing
-# for the dashboard -- no document images or OCR text are kept here, so
-# this doesn't add any new privacy/data-retention concern.
+# NEW: in-memory analytics storage.
 analytics_records = []
+
+app.add_middleware(
+    CORSMiddleware,
+    # BUG FIX / SECURITY NOTE: restricted from "*" to an explicit allow-list
+    # read from CORS_ORIGINS. This is more secure, but it means your
+    # deployed Vercel URL MUST be added to CORS_ORIGINS in production, or
+    # the deployed frontend will be silently blocked -- this is easy to
+    # miss since it works fine locally (localhost is in the default list)
+    # and only breaks once deployed.
+    allow_origins=[o.strip() for o in os.getenv("CORS_ORIGINS", "http://localhost:3000,http://localhost:5173").split(",") if o.strip()],
+    allow_credentials=False,
+    allow_methods=["*"],
+    allow_headers=["*"],
+)
 
 def normalize_text(s: str) -> str:
     if not s:
@@ -688,6 +812,18 @@ async def screen_document(
     uidai_pubkey_bytes = await uidai_pubkey.read() if uidai_pubkey is not None else None
     linked_contents = await linked_document.read() if linked_document is not None else None
 
+    # NEW: cybersecurity checks -- reject disallowed file types/oversized
+    # uploads before any processing, and fingerprint the primary document.
+    try:
+        validate_image_upload(file.content_type, contents)
+        if selfie_contents is not None:
+            validate_image_upload(selfie.content_type, selfie_contents)
+        if linked_contents is not None:
+            validate_image_upload(linked_document.content_type, linked_contents)
+        document_hash = sha256_bytes(contents)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
     try:
         pil_img = Image.open(io.BytesIO(contents)).convert("RGB")
         nparr = np.frombuffer(contents, np.uint8)
@@ -1072,8 +1208,25 @@ async def screen_document(
             "document_type": doc_type_guess,
         })
 
+        # NEW: tamper-evident audit log entry (hash-linked to the previous
+        # entry -- if any past entry is altered afterwards, verify_chain()
+        # in audit_log.py will detect the break) and an optional bridge to
+        # a real Fabric network if one is ever actually deployed.
+        verification_id = "VER-" + datetime.utcnow().strftime("%Y%m%d%H%M%S") + "-" + secrets.token_hex(4).upper()
+        blockchain_status = "VERIFIED" if risk_level == "Low" else "REVIEW" if risk_level == "Medium" else "SUSPICIOUS"
+        audit_result = append_event({
+            "verification_id": verification_id,
+            "document_hash": document_hash,
+            "document_type": doc_type_guess,
+            "risk_level": risk_level,
+            "risk_score": score,
+        })
+        fabric_result = _fabric_publish(verification_id, document_hash, blockchain_status)
+
         return {
             "status": "success",
+            "verification_id": verification_id,
+            "document_hash": document_hash,
             "filename": file.filename,
             "document_type_guess": doc_type_guess,
             "extracted": extracted,
@@ -1095,10 +1248,20 @@ async def screen_document(
             "has_icon": has_icon,
             "face_match_score": face_match_score,
             "face_match_pass": face_match_pass,
+            "security": {
+                "sha256": document_hash,
+                "audit_log": audit_result,
+            },
+            "blockchain": fabric_result,
         }
 
     except Exception as e:
-        return {"status": "error", "message": str(e), "risk_score": 100, "risk_level": "High"}
+        # SECURITY IMPROVEMENT: don't leak raw internal exception text to
+        # the client (could reveal file paths, library internals, etc.) --
+        # log it server-side instead, where it's still fully available for
+        # debugging.
+        print(f"[ERROR] Screening request failed: {type(e).__name__}: {e}")
+        return {"status": "error", "message": "Document screening failed safely. Check server logs for details.", "risk_score": 100, "risk_level": "High"}
 
 
 # -------------------------
